@@ -31,7 +31,7 @@ from urllib.parse import parse_qs, urlparse
 
 from bs4 import BeautifulSoup, NavigableString, Tag
 
-PARSER_VERSION = "1.0.0"
+PARSER_VERSION = "1.2.0"
 SHOW_RE = re.compile(r"/uptodate/show/(\d+(?:,\d+)*)/?$")
 BLOCK_TAGS = {"p", "div", "li", "ul", "ol", "table", "h1", "h2", "h3", "h4", "h5", "h6", "dl", "dt", "dd", "section", "form", "blockquote", "pre"}
 SKIP_TAGS = {"script", "style", "noscript", "button", "select", "option", "input", "textarea"}
@@ -157,7 +157,7 @@ def walk_inline(node, acc: Inline):
             if not text.strip():
                 continue
             if info["type"] == "citation":
-                acc.citations.extend(int(n) for n in re.findall(r"\d+", text))
+                acc.citations.extend(citation_numbers(text))
                 acc.add(text)
                 continue
             if info["type"] == "grade":
@@ -193,6 +193,15 @@ def walk_inline(node, acc: Inline):
             merge(acc, sub, "~", "~")
             continue
         walk_inline(child, acc)
+
+
+def citation_numbers(text: str) -> list[int]:
+    """'1-3,5' -> [1, 2, 3, 5] (ranges expanded; en dashes too)."""
+    out: list[int] = []
+    for a, b in re.findall(r"(\d+)(?:\s*[-\u2010-\u2015]\s*(\d+))?", text):
+        lo, hi = int(a), int(b) if b else int(a)
+        out.extend(range(lo, hi + 1) if 0 <= hi - lo <= 200 else (lo, hi))
+    return out
 
 
 def merge(acc: Inline, sub: Inline, mark: str, close: str | None = None):
@@ -233,6 +242,25 @@ def inline_block(el: Tag) -> dict:
 
 # --------------------------------------------------------------------------- tables & generic blocks
 
+CELL_BLOCK_TAGS = ["ul", "ol", "p", "div", "table", "br"]
+
+
+def cell_content(cell: Tag) -> tuple[str, str]:
+    """(markdown, text) of a table cell, keeping lists/paragraphs inside it apart."""
+    if not cell.find(CELL_BLOCK_TAGS):
+        b = inline_block(cell)
+        return b["markdown"], b["text"]
+    md_parts, text_parts = [], []
+    for b in generic_blocks(cell):
+        if b["type"] == "list_item":
+            md_parts.append("• " + b["markdown"])
+            text_parts.append("• " + b["text"])
+        else:
+            md_parts.append(b["markdown"].replace("\n", "<br>"))
+            text_parts.append(b["text"])
+    return "<br>".join(md_parts), " ".join(text_parts)
+
+
 def table_to_grid(table: Tag) -> list[list[str]]:
     rows: list[list[str]] = []
     spans: dict[tuple[int, int], str] = {}
@@ -243,7 +271,7 @@ def table_to_grid(table: Tag) -> list[list[str]]:
             while (r, c) in spans:
                 row.append(spans.pop((r, c)))
                 c += 1
-            text = inline_block(cell)["markdown"].replace("|", "\\|").replace("\n", " ")
+            text = cell_content(cell)[0].replace("|", "\\|").replace("\n", " ")
             colspan = int(cell.get("colspan", 1) or 1)
             rowspan = int(cell.get("rowspan", 1) or 1)
             for k in range(colspan):
@@ -261,7 +289,7 @@ def table_to_grid(table: Tag) -> list[list[str]]:
 def table_block(table: Tag) -> dict:
     grid = table_to_grid(table)
     width = max((len(r) for r in grid), default=0)
-    plain_lines = [" | ".join(clean(x) for x in r if x) for r in grid]
+    plain_lines = [" | ".join(clean(x.replace("<br>", " ").replace("**", "")) for x in r if x) for r in grid]
     if width <= 1:
         # UpToDate often uses one-column tables as formatted lists.
         lines = []
@@ -269,7 +297,7 @@ def table_block(table: Tag) -> dict:
             cell = tr.find(["td", "th"])
             if not cell:
                 continue
-            md = inline_block(cell)["markdown"]
+            md = cell_content(cell)[0].replace("<br>", "  \n")
             if not md:
                 continue
             cls = " ".join(cell.get("class") or [])
@@ -616,8 +644,11 @@ def parse_graphic(root: Tag, page: dict, assets_dir: Path, rel_assets: str) -> d
                 name = f"{page['id'].replace(',', '_')}_{n}_{m}.{ext}"
                 assets_dir.mkdir(parents=True, exist_ok=True)
                 (assets_dir / name).write_bytes(data)
-                images.append({"file": f"{rel_assets}/{name}", "format": ext, "bytes": len(data),
-                               "sha256": hashlib.sha256(data).hexdigest(), "alt": img.get("alt") or None})
+                image = {"file": f"{rel_assets}/{name}", "format": ext, "bytes": len(data),
+                         "sha256": hashlib.sha256(data).hexdigest(), "alt": img.get("alt") or None}
+                if img.get("data-original-src"):
+                    image["original_url"] = img["data-original-src"]
+                images.append(image)
             elif src:
                 images.append({"url": src, "alt": img.get("alt") or None})
         if images:
@@ -758,6 +789,8 @@ def parse_payload(page: dict, assets_dir: Path, rel_assets: str, index: MapIndex
         "url": page["url"],
         "version": page.get("version"),
         "fetched_at": page.get("fetched_at"),
+        "crawler": page.get("crawler"),
+        "parent": page.get("parent"),
         "source_sha256": hashlib.sha256(page["html"].encode()).hexdigest(),
     }
     # Drug pages put the update date into the version line:

@@ -13,3 +13,9 @@ map_history/graph-*.json.gz
 node_modules/
 .venv/
 __pycache__/
+
+# Per-person crawler settings (template: crawler.config.example.jsonc)
+crawler.config.jsonc
+# Other people's data folders copied in for merging
+data*/
+merged*/

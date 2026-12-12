@@ -1,14 +1,20 @@
 {
   "name": "medilib-uptodate-crawler",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "type": "module",
-  "description": "Resumable, browser-based capture of MediLib UpToDate pages with an offline parser for RAG",
+  "description": "Resumable, browser-based capture of MediLib UpToDate pages (split across several people), with an offline parser and RAG export",
   "scripts": {
+    "setup": "node tools/setup.mjs",
+    "login": "node tools/import_cookies.mjs",
+    "list": "node tools/list.mjs",
     "crawl": "node crawl.mjs",
-    "crawl:anaphylaxis": "node crawl.mjs --directory-id 683",
-    "map": "node crawl_map.mjs",
-    "parse": "python parse_pages.py"
+    "start": "node crawl.mjs",
+    "status": "node tools/status.mjs",
+    "merge": "node tools/merge.mjs",
+    "parse": "node tools/py.mjs parse_pages.py",
+    "export": "node tools/py.mjs export_rag.py",
+    "map": "node crawl_map.mjs"
   },
   "dependencies": {
     "playwright": "^1.65.1"

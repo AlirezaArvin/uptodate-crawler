@@ -1,0 +1,61 @@
+// Crawler settings for ONE person / computer.
+// `npm run setup` copies this file to crawler.config.jsonc (your own copy, not committed).
+// Command-line flags override these values, e.g.  npm run crawl -- --specialty Neurology
+{
+  // Your name: recorded with every page you capture (letters, digits, . _ -).
+  "crawler_name": "your-name",
+
+  // ---------------------------------------------------------------- what to crawl
+  // The selection is the union of the four lists below. Agree with your friends
+  // who takes what, so nobody crawls the same pages. `npm run list` shows the
+  // options with page counts; `npm run crawl -- --plan` shows your exact page list.
+  //
+  // sections:     "all", or any of "clinical", "whatsnew", "patient", "calculators",
+  //               "drugs", "discovered" (pages linked from captured pages but not in the map)
+  // specialties:  clinical specialties by name or id, e.g. ["Cardiovascular Medicine", 21]
+  //               (implies the clinical section, limited to these specialties)
+  // directories:  any map directory by id or path, e.g. [683, "Drug Information > Pediatric drug information"]
+  //               (`npm run list -- anaphylaxis` finds ids)
+  // articles:     single page ids, e.g. [392, "139914,139915"]
+  "sections": [],
+  "specialties": ["Allergy and Immunology"],
+  "directories": [],
+  "articles": [],
+
+  // A topic listed under several specialties belongs to the FIRST one in the map,
+  // so specialties never overlap. Set false to take every topic a specialty lists.
+  "exclusive_specialties": true,
+
+  // Start (or jump) to a page id, page title, or specialty/directory name inside
+  // your selection. Normally leave null: every run continues where the last one stopped.
+  "start_from": null,
+
+  // Capture each page's tables / figures / algorithms / pictures right after it.
+  "graphics": true,
+
+  // ---------------------------------------------------------------- pace and safety
+  // Pause between pages (ms) plus a random extra up to delay_jitter_ms.
+  // If you get blocked, raise delay_ms (e.g. 10000).
+  "delay_ms": 5000,
+  "delay_jitter_ms": 2000,
+  // After this many failures in a row: pause cooldown_minutes, try again; stop after
+  // max_cooldowns pauses without success (exit code 4).
+  "max_consecutive_failures": 5,
+  "cooldown_minutes": 30,
+  "max_cooldowns": 3,
+  // Internet down / site not answering: keep waiting this long before giving up.
+  "max_outage_minutes": 240,
+  // A page that failed this many times is skipped (retry later with --retry-failed).
+  "max_attempts": 3,
+  // Keep the computer awake while crawling (macOS caffeinate, Windows, Linux systemd-inhibit).
+  "keep_awake": true,
+
+  // Browser: "auto" = Playwright's Chromium if installed, else Google Chrome, else Microsoft Edge.
+  // (Playwright's own browser download is blocked from Iran; installed Chrome/Edge work.)
+  "browser": "auto",
+
+  // ---------------------------------------------------------------- folders
+  "data_dir": "data",
+  "map_file": "uptodate_directory_graph.json",
+  "profile_dir": ".medilib-browser-profile"
+}
