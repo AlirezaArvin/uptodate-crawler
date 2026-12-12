@@ -129,47 +129,17 @@ therefore leaves those trees out of the clinical scope (`RESERVED_ROOTS`).
 About 3.5 s per page load, plus the pause (`--delay-ms`, default 5 s). Roughly 21k articles plus
 an estimated 30–60k graphics means about **5–8 days of continuous crawling** at the default pace.
 
-## How to continue on the laptop (Windows, in Iran)
+## How to continue locally
 
-```powershell
-git pull
-npm install
-npx playwright install chromium
-python -m venv .venv
-.venv\Scripts\activate
-pip install -r requirements.txt
-```
+Superseded (2026-12-12): the crawler now runs on macOS, Windows and Linux, is configured per person
+in `crawler.config.jsonc`, and the work can be split between several people and merged. Follow
+[README.md](../README.md). Two findings from the first local setup (macOS, in Iran):
 
-**Login** (once): log in to medilib.ir in your normal browser, export the cookies with
-Cookie-Editor (Export → JSON) to `medilib_cookies.json` in the project folder, then:
-
-```powershell
-node tools\import_cookies.mjs medilib_cookies.json
-```
-
-**Test** (about 20 topics plus about 100 graphics, 10–15 min), then check and parse:
-
-```powershell
-node crawl.mjs --directory-id 683
-python parse_pages.py
-```
-
-Check that `data\ledger.jsonl` has no `error`/`network` lines, and look at a few
-`data\parsed\*.json` files (e.g. `392.json`, a graphic, `data\assets\` images).
-
-**Then crawl in order** (resumable: rerun the same command after any stop):
-
-```powershell
-node crawl.mjs --scope clinical --specialty "Allergy and Immunology"
-node crawl.mjs --scope clinical            # all specialties, in map order
-node crawl.mjs --scope all                 # then whatsnew, patient, calculators, drugs
-node crawl.mjs --scope discovered          # pages linked but missing from the map
-```
-
-Laptop tips: keep it plugged in and stop it from sleeping during long runs; Ctrl+C stops safely.
-If you see exit code 3, re-import fresh cookies. If you see exit code 4 or 5, wait, then rerun.
-Watch the first hours for blocks even from Iran: if they appear, raise `--delay-ms`
-(e.g. 10000).
+* Playwright's browser download (`npx playwright install chromium`) is geo-blocked from Iran
+  ("this service is not available in your location"). The crawler therefore drives the installed
+  Google Chrome or Microsoft Edge (`"browser": "auto"`).
+* From the Iranian laptop, Chrome cleared the ArvanCloud check page and read robots.txt normally;
+  without a login, articles redirect to `/uptodate/NoAccess` as expected (exit code 3).
 
 ## Open items / next steps
 

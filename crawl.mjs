@@ -6,85 +6,132 @@
 // Turning raw HTML into structured JSON is a separate, offline step
 // (parse_pages.py), so parser fixes never require re-crawling.
 //
-// Order: scopes in sequence (clinical topics by specialty, What's new, patient
-// education, calculators, drug monographs), and each page's graphics are
-// fetched right after the page itself.
+// What to crawl comes from crawler.config.jsonc (or command-line flags), so
+// several people can each crawl their own part and merge the results later.
+// Each page's graphics are fetched right after the page itself.
 import fs from "node:fs/promises";
-import { createReadStream } from "node:fs";
 import crypto from "node:crypto";
 import path from "node:path";
-import readline from "node:readline";
 import zlib from "node:zlib";
+import { hasSelection, loadOptions } from "./lib/config.mjs";
+import { keepAwake } from "./lib/keepawake.mjs";
 import {
-  AuthError, BlockedError, ChallengeError, IncompleteError, NetworkError, NotFoundError,
-  BASE_URL, DEFAULT_PROFILE, classifyUrl, formatDuration, launchBrowser, openPage,
+  AuthError, BlockedError, ChallengeError, IncompleteError, NetworkError,
+  BASE_URL, classifyUrl, formatDuration, launchBrowser, openPage,
   siteReachable, sleep, verifyRobots, writeFileAtomic,
 } from "./lib/medilib.mjs";
+import { SiteMap, buildPlan } from "./lib/plan.mjs";
+import { acquireLock, appendLedger, loadLedger } from "./lib/store.mjs";
 
-const SCOPE_ORDER = ["clinical", "whatsnew", "patient", "calculators", "drugs"];
-const RESERVED_ROOTS = {
-  drugs: "Drug Information",
-  patient: "Patient Education",
-  calculators: "Calculators",
-  whatsnew: "What's New",
-};
-const NON_SPECIALTY_ROOTS = new Set([
-  "Drug Information", "Patient Education", "Calculators", "What's New",
-  "Practice Changing Updates", "Authors and Editors",
-]);
-
-const options = parseArgs(process.argv.slice(2));
+let options;
+try {
+  ({ options } = loadOptions(process.argv.slice(2)));
+} catch (error) {
+  console.error(error.message);
+  process.exit(2);
+}
 if (options.help) {
   printHelp();
   process.exit(0);
 }
+if (!hasSelection(options)) {
+  console.error(
+    "Nothing selected to crawl. Set sections / specialties / directories / articles in crawler.config.jsonc\n" +
+      "(run `npm run setup` to create it), or pass e.g. --specialty \"Cardiovascular Medicine\". See `npm run crawl -- --help`.",
+  );
+  process.exit(2);
+}
 
-const dataDir = path.resolve(options.dataDir);
+const dataDir = options.data_dir;
 const rawDir = path.join(dataDir, "raw");
 const historyDir = path.join(rawDir, "history");
 const ledgerPath = path.join(dataDir, "ledger.jsonl");
+
+let map;
+let ledger;
+let plan;
+try {
+  map = SiteMap.load(options.map_file);
+  ledger = await loadLedger(ledgerPath);
+  plan = buildPlan(map, options, ledger, { includeDone: Boolean(options.list_targets) });
+} catch (error) {
+  console.error(error.message);
+  process.exit(2);
+}
+
+if (options.list_targets) {
+  const lines = plan.map((item) => {
+    const done = ledger.ok.has(String(item.id)) ? "done" : "todo";
+    return `${done}\t${item.section}\t${item.group}\t${item.id}\t${item.title}\n`;
+  });
+  const todo = plan.filter((p) => !ledger.ok.has(String(p.id))).length;
+  lines.push(`${plan.length} pages selected, ${todo} still to capture (graphics come on top, about 3 per topic).\n`);
+  // Let a large listing flush to a pipe before exiting.
+  process.stdout.write(lines.join(""), () => process.exit(0));
+  await new Promise(() => {});
+}
+if (plan.length === 0) {
+  console.log("Nothing to do: every selected page is already captured. (See `npm run status`.)");
+  process.exit(0);
+}
+
+let releaseLock;
+try {
+  releaseLock = acquireLock(dataDir, "crawl");
+} catch (error) {
+  console.error(error.message);
+  process.exit(2);
+}
 await fs.mkdir(historyDir, { recursive: true });
 
-const graph = JSON.parse(await fs.readFile(options.graphPath, "utf8"));
-const ledger = await loadLedger(ledgerPath);
-const plan = buildPlan(graph, options, ledger);
-if (plan.length === 0) {
-  console.log("Nothing to do: every selected page is already captured.");
-  process.exit(0);
-}
-
-if (options.listTargets) {
-  for (const item of plan) console.log(`${item.scope}\t${item.group}\t${item.id}\t${item.title}`);
-  console.log(`${plan.length} pages planned (graphics are discovered during the crawl).`);
-  process.exit(0);
-}
-
-console.log(`Data directory: ${dataDir}`);
-console.log(`Planned pages (before graphics): ${plan.length}; already captured: ${ledger.ok.size}`);
+console.log(`Crawler: ${options.crawler_name}   data: ${dataDir}   config: ${options.config_path ?? "(none)"}`);
+console.log(`Selected pages still to capture: ${plan.length} (+ their graphics); already captured in this data folder: ${ledger.ok.size}`);
+console.log(`Starting at: ${plan[0].id} "${plan[0].title}" [${plan[0].group}]`);
+console.log("Press Ctrl+C once to stop after the current page (twice to quit immediately).\n");
+if (options.keep_awake) keepAwake();
 
 const { context, page } = await launchBrowser({
-  profilePath: options.profilePath, headless: !options.headed, blockThirdParty: Boolean(options.blockAssets),
+  profilePath: options.profile_dir, headless: !options.headed, blockThirdParty: Boolean(options.block_assets),
+  browser: options.browser,
+}).catch((error) => {
+  console.error(error.message);
+  releaseLock();
+  process.exit(2);
 });
 let stopRequested = false;
 const requestStop = () => {
-  if (!stopRequested) console.log("\nStopping after the current page; progress is saved.");
+  if (stopRequested) {
+    console.log("\nQuitting now. Progress up to the last finished page is saved.");
+    releaseLock();
+    process.exit(130);
+  }
+  console.log("\nStopping after the current page; progress is saved. (Ctrl+C again to quit now.)");
   stopRequested = true;
 };
-process.once("SIGINT", requestStop);
-process.once("SIGTERM", requestStop);
+process.on("SIGINT", requestStop);
+process.on("SIGTERM", requestStop);
+
+/** Sleep that ends early when a stop is requested. */
+async function pause(ms) {
+  const end = Date.now() + ms;
+  while (!stopRequested && Date.now() < end) await sleep(Math.min(1000, end - Date.now()));
+}
 
 let exitCode = 0;
+let exitReason = "";
 const stats = { captured: 0, graphics: 0, failed: 0, skipped: 0, started: Date.now() };
+let lastItem = null;
 try {
   await verifyRobots(page, ["/uptodate/show/", "/uptodate/"]);
-  const queue = plan.map((item) => ({ ...item, kind_hint: null, parent: null }));
+  const queue = plan.map((item) => ({ ...item, parent: null }));
   const queued = new Set(queue.map((item) => String(item.id)));
   let consecutiveFailures = 0;
+  let cooldowns = 0;
   let lastGroup = null;
 
   while (queue.length > 0 && !stopRequested) {
-    if (options.limit !== undefined && stats.captured >= options.limit) {
-      console.log(`Reached --limit ${options.limit}.`);
+    if (options.limit && stats.captured >= options.limit) {
+      exitReason = `reached the limit of ${options.limit} pages`;
       break;
     }
     const item = queue.shift();
@@ -93,12 +140,12 @@ try {
       stats.skipped += 1;
       continue;
     }
-    if ((ledger.failures.get(id) ?? 0) >= options.maxAttempts && !options.retryFailed) {
+    if ((ledger.failures.get(id) ?? 0) >= options.max_attempts && !options.retry_failed) {
       stats.skipped += 1;
       continue;
     }
     if (item.group !== lastGroup && !item.parent) {
-      console.log(`\n=== ${item.scope} / ${item.group} ===`);
+      console.log(`\n=== ${item.section} / ${item.group} ===`);
       lastGroup = item.group;
     }
 
@@ -109,38 +156,60 @@ try {
       ledger.ok.set(id, record);
       ledger.failures.delete(id);
       consecutiveFailures = 0;
+      cooldowns = 0;
       stats.captured += 1;
       if (item.parent) stats.graphics += 1;
+      else lastItem = item;
 
       // Graphics of this page come next, so each topic is complete before moving on.
-      if (!options.noGraphics) {
+      if (options.graphics) {
         const graphics = record.links.graphics.filter((g) => !queued.has(String(g)) && !ledger.ok.has(String(g)));
         for (const g of graphics.reverse()) {
           queued.add(String(g));
           queue.unshift({
             id: g, title: `graphic of ${id}`, url: `${BASE_URL}/uptodate/show/${g}`,
-            scope: item.scope, group: item.group, parent: id,
+            section: item.section, group: item.group, parent: id,
           });
         }
       }
       const pending = queue.length;
-      const elapsed = Date.now() - stats.started;
-      const rate = elapsed / Math.max(1, stats.captured);
+      const rate = (Date.now() - stats.started) / Math.max(1, stats.captured);
       console.log(
         `${item.parent ? "  ↳" : "•"} ${id} [${record.kind}] ${record.title.slice(0, 70)} ` +
           `(${(record.bytes / 1024).toFixed(0)} KB, ${((Date.now() - started) / 1000).toFixed(1)} s) ` +
           `| done ${stats.captured}, queue ${pending}, ~${formatDuration(rate * pending)} left`,
       );
     } catch (error) {
-      if (error instanceof NetworkError) {
-        // The site is not answering at all: not this page's fault. Wait until it
-        // answers again (growing pauses), retry the same page, give up after --max-outage-minutes.
+      // A timeout while the site still answers is this page's problem (very slow or stuck),
+      // not an outage: count it as a page failure so it cannot be retried forever.
+      const outage = error instanceof NetworkError && !(await siteReachable());
+      if (outage) {
+        // No answer at all (Wi-Fi down, laptop woke up, VPN switched…): not this page's
+        // fault. Wait until the site answers again, then retry the same page.
         console.error(`✗ ${id}: site not answering (${error.message})`);
-        await appendLedger({ id, url: item.url, status: "network", error: error.message, at: new Date().toISOString() });
-        const waitedOut = await waitForSite();
-        if (!waitedOut) {
-          console.error(`Site unreachable for over ${options.maxOutageMinutes} minutes: stopping.`);
-          exitCode = 5;
+        await appendLedger(ledgerPath, { id, url: item.url, status: "network", error: error.message, crawler: options.crawler_name, at: new Date().toISOString() });
+        const back = await waitForSite();
+        if (!back) {
+          if (!stopRequested) {
+            exitCode = 5;
+            exitReason = `the site was unreachable for over ${options.max_outage_minutes} minutes`;
+          }
+          break;
+        }
+        queue.unshift(item);
+        continue;
+      }
+      if (error instanceof AuthError) {
+        // A login problem is not the page's fault: it does not count toward max_attempts.
+        console.error(`✗ ${id}: ${error.message}`);
+        await appendLedger(ledgerPath, { id, url: item.url, status: "auth", error: error.message, crawler: options.crawler_name, at: new Date().toISOString() });
+        // One fresh check before stopping: a single odd redirect should not end a run.
+        await pause(30_000);
+        if (stopRequested || !(await checkLogin(page))) {
+          if (!stopRequested) {
+            exitCode = 3;
+            exitReason = "the login session is no longer valid (expired, logged out, or the account is used elsewhere)";
+          }
           break;
         }
         queue.unshift(item);
@@ -148,48 +217,71 @@ try {
       }
       stats.failed += 1;
       consecutiveFailures += 1;
-      const failure = { id, url: item.url, scope: item.scope, parent: item.parent, error: error.message, error_type: error.constructor.name };
-      await appendLedger({ ...failure, status: "error", at: new Date().toISOString() });
+      const failure = {
+        id, url: item.url, section: item.section, parent: item.parent, error: error.message,
+        error_type: error.constructor.name, crawler: options.crawler_name,
+      };
+      await appendLedger(ledgerPath, { ...failure, status: "error", at: new Date().toISOString() });
       ledger.failures.set(id, (ledger.failures.get(id) ?? 0) + 1);
       console.error(`✗ ${id}: ${error.message}`);
 
-      if (error instanceof AuthError) {
-        // One fresh check before stopping: a single odd redirect should not end a run.
-        await sleep(30_000);
-        const stillLoggedIn = await checkLogin(page);
-        if (!stillLoggedIn) {
-          console.error("Login session lost. Re-import cookies (tools/import_cookies.mjs) and rerun.");
-          exitCode = 3;
-          break;
-        }
-        queue.unshift(item);
+      if (error instanceof NetworkError) {
+        if ((ledger.failures.get(id) ?? 0) < options.max_attempts) queue.push(item); // try again at the end
       } else if (error instanceof BlockedError || error instanceof ChallengeError) {
         const wait = Math.min(30 * 60_000, 60_000 * 2 ** (consecutiveFailures - 1));
-        console.error(`  backing off ${formatDuration(wait)} (consecutive failures: ${consecutiveFailures})`);
-        await sleep(wait);
+        console.error(`  the site is refusing us: backing off ${formatDuration(wait)} (failures in a row: ${consecutiveFailures})`);
+        await pause(wait);
+        queue.unshift(item); // retry this page (it still counts toward max_attempts)
       }
-      if (consecutiveFailures >= options.maxConsecutiveFailures) {
-        console.error(`${consecutiveFailures} failures in a row: stopping to protect the account.`);
-        exitCode = 4;
-        break;
+      if (consecutiveFailures >= options.max_consecutive_failures) {
+        if (cooldowns >= options.max_cooldowns) {
+          exitCode = 4;
+          exitReason = `${consecutiveFailures} failures in a row even after ${cooldowns} cool-down(s)`;
+          break;
+        }
+        cooldowns += 1;
+        console.error(
+          `${consecutiveFailures} failures in a row: cooling down ${options.cooldown_minutes} min ` +
+            `(cool-down ${cooldowns} of ${options.max_cooldowns}) to protect the account.`,
+        );
+        await pause(options.cooldown_minutes * 60_000);
+        consecutiveFailures = options.max_consecutive_failures - 1; // one more failure → next cool-down
       }
     }
-    if (queue.length > 0 && !stopRequested) await sleep(options.delayMs);
+    if (queue.length > 0 && !stopRequested) {
+      await pause(options.delay_ms + Math.floor(Math.random() * (options.delay_jitter_ms + 1)));
+    }
+    if (queue.length === 0) exitReason = "done";
   }
+} catch (error) {
+  exitCode = 1;
+  exitReason = `unexpected error: ${error.stack ?? error.message}`;
 } finally {
   await context.close().catch(() => {});
 }
+
 console.log(
   `\nCaptured ${stats.captured} pages (${stats.graphics} graphics), failed ${stats.failed}, ` +
     `skipped ${stats.skipped}, in ${formatDuration(Date.now() - stats.started)}.`,
 );
+if (lastItem) console.log(`Last finished page: ${lastItem.id} "${lastItem.title}" [${lastItem.group}]`);
+if (stopRequested && !exitReason) exitReason = "stopped by you";
+if (exitReason === "done") console.log("All selected pages are done. Next: npm run parse (or merge with your friends first).");
+else if (exitReason) console.log(`Stopped because ${exitReason}.`);
+const advice = {
+  3: "Log in again in your browser, export the cookies, run `npm run login -- medilib_cookies.json`, then `npm run crawl`.",
+  4: "Wait an hour or two (or switch network: no VPN), then run `npm run crawl` again. Consider a larger delay_ms.",
+  5: "Check your internet connection (and turn a VPN off), then run `npm run crawl` again.",
+};
+if (exitReason !== "done") console.log(advice[exitCode] ?? "Run `npm run crawl` again any time: it continues where it stopped. `npm run status` shows progress.");
+releaseLock();
 process.exit(exitCode || (stopRequested ? 130 : 0));
 
 // ---------------------------------------------------------------------------
 
 async function capturePage(pageHandle, item) {
-  const { status, finalUrl } = await openPage(pageHandle, item.url, { timeoutMs: options.timeoutMs });
-  const data = await pageHandle.evaluate(() => {
+  const { status, finalUrl } = await openPage(pageHandle, item.url, { timeoutMs: options.timeout_ms });
+  const data = await pageHandle.evaluate(async () => {
     const root = document.querySelector(".uptodate2");
     const q = (sel) => document.querySelector(sel);
     const text = (sel) => (q(sel)?.textContent ?? "").replace(/\s+/g, " ").trim();
@@ -199,16 +291,39 @@ async function capturePage(pageHandle, item) {
     else if (q("#drugTitle")) kind = "drug";
     else if (q("#topicText") && /^Patient education/i.test(text("#topicTitle"))) kind = "patient";
     else if (q("#topicText")) kind = "topic";
+
+    // Images that are not inline (data:) are fetched with the logged-in session and
+    // embedded, so the raw capture is self-contained (no second trip to the site).
+    let imagesInlined = 0;
+    let imagesMissing = 0;
+    for (const img of root?.querySelectorAll(".graphic img, #topicText img, #topicContentCalculator img") ?? []) {
+      const src = img.getAttribute("src") || img.getAttribute("data-src") || "";
+      if (!src || src.startsWith("data:")) continue;
+      try {
+        const response = await fetch(new URL(src, location.href), { credentials: "include" });
+        const blob = await response.blob();
+        if (!response.ok || !blob.type.startsWith("image/")) throw new Error(String(response.status));
+        const dataUrl = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result);
+          reader.onerror = reject;
+          reader.readAsDataURL(blob);
+        });
+        img.setAttribute("data-original-src", src);
+        img.setAttribute("src", dataUrl);
+        imagesInlined += 1;
+      } catch {
+        imagesMissing += 1;
+      }
+    }
+
     let references = null;
     try {
       references = typeof topicReferences === "undefined" ? null : topicReferences; // eslint-disable-line no-undef
     } catch {
       references = null;
     }
-    const links = [...(root?.querySelectorAll("a[href]") ?? [])].map((a) => ({
-      href: a.href,
-      cls: a.className || "",
-    }));
+    const links = [...(root?.querySelectorAll("a[href]") ?? [])].map((a) => ({ href: a.href, cls: a.className || "" }));
     return {
       kind,
       title: (root?.querySelector("h1")?.textContent ?? document.title).replace(/\s+/g, " ").trim(),
@@ -216,6 +331,8 @@ async function capturePage(pageHandle, item) {
       version: text("#topicVersionRevision") || text("#graphicVersion") || null,
       body_text_length: (q("#topicText")?.innerText ?? q(".graphic")?.innerText ?? "").length,
       has_image: !!root?.querySelector(".graphic img[src^='data:']"),
+      images_inlined: imagesInlined,
+      images_missing: imagesMissing,
       html: root?.outerHTML ?? null,
       references,
       links,
@@ -235,17 +352,22 @@ async function capturePage(pageHandle, item) {
 
 async function saveCapture(capture, item) {
   const id = String(item.id);
+  const fetchedAt = new Date().toISOString();
   const payload = JSON.stringify({
     schema_version: 1,
     id,
     url: item.url,
     final_url: capture.final_url,
     http_status: capture.status,
-    fetched_at: new Date().toISOString(),
+    fetched_at: fetchedAt,
+    crawler: options.crawler_name,
     kind: capture.kind,
     title: capture.title,
     document_title: capture.document_title,
     version: capture.version,
+    parent: item.parent ?? null,
+    images_inlined: capture.images_inlined,
+    images_missing: capture.images_missing,
     references: capture.references,
     html: capture.html,
   });
@@ -277,266 +399,78 @@ async function saveCapture(capture, item) {
     kind: capture.kind,
     title: capture.title,
     version: capture.version,
-    scope: item.scope,
+    section: item.section,
     group: item.group,
     parent: item.parent ?? null,
+    crawler: options.crawler_name,
     sha256,
     bytes: gz.length,
+    images_missing: capture.images_missing || undefined,
     changed: previous ? previous.sha256 !== sha256 : null,
-    file: path.relative(dataDir, file).split(path.sep).join("/"),
-    at: new Date().toISOString(),
+    file: `raw/${id}.json.gz`,
+    at: fetchedAt,
     links: linkIds,
   };
-  await appendLedger(record);
+  await appendLedger(ledgerPath, record);
   return record;
 }
 
 async function waitForSite() {
   const started = Date.now();
-  let pause = 5 * 60_000;
-  while (!stopRequested && Date.now() - started < options.maxOutageMinutes * 60_000) {
-    console.error(`  pausing ${formatDuration(pause)} before checking the site again`);
-    await sleep(pause);
+  let wait = 60_000;
+  while (!stopRequested && Date.now() - started < options.max_outage_minutes * 60_000) {
+    console.error(`  waiting ${formatDuration(wait)} before checking the connection again (Ctrl+C to stop)`);
+    await pause(wait);
+    if (stopRequested) break;
     if (await siteReachable()) {
-      console.error(`  site answers again after ${formatDuration(Date.now() - started)}; resuming slowly`);
-      await sleep(60_000);
-      return true;
+      console.error(`  the site answers again after ${formatDuration(Date.now() - started)}; resuming gently`);
+      await pause(30_000);
+      return !stopRequested;
     }
-    pause = Math.min(pause * 2, 60 * 60_000);
+    wait = Math.min(wait * 2, 30 * 60_000);
   }
   return false;
 }
 
 async function checkLogin(pageHandle) {
   try {
-    await openPage(pageHandle, `${BASE_URL}/uptodate/show/392`, { timeoutMs: options.timeoutMs });
+    await openPage(pageHandle, `${BASE_URL}/uptodate/show/392`, { timeoutMs: options.timeout_ms });
     return true;
   } catch {
     return false;
   }
 }
 
-async function appendLedger(entry) {
-  await fs.appendFile(ledgerPath, `${JSON.stringify(entry)}\n`);
-}
-
-async function loadLedger(file) {
-  const ok = new Map();
-  const failures = new Map();
-  try {
-    const lines = readline.createInterface({ input: createReadStream(file), crlfDelay: Infinity });
-    for await (const line of lines) {
-      if (!line.trim()) continue;
-      let entry;
-      try {
-        entry = JSON.parse(line);
-      } catch {
-        continue; // a torn last line after a crash
-      }
-      if (entry.status === "ok") {
-        ok.set(String(entry.id), entry);
-        failures.delete(String(entry.id));
-      } else if (entry.status === "error") {
-        failures.set(String(entry.id), (failures.get(String(entry.id)) ?? 0) + 1);
-      }
-    }
-  } catch (error) {
-    if (error.code !== "ENOENT") throw error;
-  }
-  return { ok, failures };
-}
-
-function buildPlan(graphValue, runOptions, ledgerValue) {
-  const nodes = new Map(graphValue.nodes.map((n) => [n.key, n]));
-  const children = new Map();
-  for (const edge of [...graphValue.edges].sort((a, b) => a.positions[0] - b.positions[0])) {
-    if (!children.has(edge.from)) children.set(edge.from, []);
-    children.get(edge.from).push(edge.to);
-  }
-  const rootChildren = children.get("directory:root") ?? [];
-  const rootByTitle = new Map(rootChildren.map((k) => [nodes.get(k)?.title, k]));
-
-  const walk = (startKey, skipDirs = new Set()) => {
-    const articles = [];
-    const dirs = new Set();
-    const queue = [startKey];
-    while (queue.length) {
-      const key = queue.shift();
-      if (dirs.has(key) || (key !== startKey && skipDirs.has(key))) continue;
-      dirs.add(key);
-      for (const child of children.get(key) ?? []) {
-        if (child.startsWith("article:")) articles.push(child);
-        else if (child.startsWith("directory:")) queue.push(child);
-      }
-    }
-    return { articles: [...new Set(articles)], dirs };
-  };
-
-  // Directories and articles that belong to the non-clinical sections.
-  const reservedDirs = new Set();
-  const reservedArticles = new Map();
-  for (const [scope, title] of Object.entries(RESERVED_ROOTS)) {
-    const key = rootByTitle.get(title);
-    if (!key) continue;
-    const { articles, dirs } = walk(key);
-    dirs.forEach((d) => reservedDirs.add(d));
-    for (const a of articles) if (!reservedArticles.has(a) || scope === "patient") reservedArticles.set(a, scope);
-  }
-  const pcu = rootByTitle.get("Practice Changing Updates");
-  if (pcu?.startsWith("article:")) reservedArticles.set(pcu, "whatsnew");
-
-  const item = (key, scope, group) => {
-    const n = nodes.get(key);
-    return { id: n.id, title: n.title, url: n.url, scope, group };
-  };
-  const plan = [];
-  const planned = new Set();
-  const add = (key, scope, group) => {
-    if (planned.has(key)) return;
-    planned.add(key);
-    plan.push({ key, ...item(key, scope, group) });
-  };
-
-  if (runOptions.articleIds.length) {
-    for (const id of runOptions.articleIds) {
-      const key = `article:${id}`;
-      if (nodes.has(key)) add(key, "selected", "selected");
-      else plan.push({ key, id, title: `article ${id}`, url: `${BASE_URL}/uptodate/show/${id}`, scope: "selected", group: "selected" });
-    }
-  } else if (runOptions.directoryId !== undefined) {
-    const key = `directory:${runOptions.directoryId}`;
-    if (!nodes.has(key)) throw new Error(`Directory ${runOptions.directoryId} is not in the map.`);
-    const skip = reservedDirs.has(key) ? new Set() : reservedDirs;
-    for (const a of walk(key, skip).articles) add(a, "directory", nodes.get(key).title);
-  } else {
-    const scopes = runOptions.scope === "all" ? SCOPE_ORDER : [runOptions.scope];
-    for (const scope of scopes) {
-      if (scope === "clinical") {
-        for (const specialtyKey of rootChildren) {
-          const title = nodes.get(specialtyKey)?.title;
-          if (!specialtyKey.startsWith("directory:") || NON_SPECIALTY_ROOTS.has(title)) continue;
-          if (runOptions.specialty && !matchesSpecialty(runOptions.specialty, specialtyKey, title)) continue;
-          for (const a of walk(specialtyKey, reservedDirs).articles) {
-            if (!reservedArticles.has(a)) add(a, "clinical", title);
-          }
-        }
-      } else if (scope === "discovered") {
-        const known = new Set(graphValue.nodes.filter((n) => n.type === "article").map((n) => String(n.id)));
-        const graphicIds = new Set([...ledgerValue.ok.values()].flatMap((r) => r.links?.graphics ?? []).map(String));
-        for (const record of ledgerValue.ok.values()) {
-          for (const id of [...(record.links?.topics ?? []), ...(record.links?.drugs ?? []), ...(record.links?.other ?? [])]) {
-            const s = String(id);
-            if (!known.has(s) && !graphicIds.has(s)) {
-              plan.push({ key: `article:${s}`, id, title: `discovered from ${record.id}`, url: `${BASE_URL}/uptodate/show/${s}`, scope, group: "discovered" });
-              known.add(s);
-            }
-          }
-        }
-      } else {
-        for (const [a, s] of reservedArticles) {
-          if (s !== scope) continue;
-          if (scope === "drugs" && /^Patient education/i.test(nodes.get(a)?.title ?? "")) continue;
-          add(a, scope, RESERVED_ROOTS[scope] ?? scope);
-        }
-      }
-    }
-  }
-
-  let result = plan.map(({ key, ...rest }) => rest);
-  if (runOptions.refreshOlderThanDays !== undefined) {
-    const cutoff = Date.now() - runOptions.refreshOlderThanDays * 86_400_000;
-    result = result.map((p) => {
-      const rec = ledgerValue.ok.get(String(p.id));
-      return rec && Date.parse(rec.at) < cutoff ? { ...p, refresh: true } : p;
-    });
-  }
-  if (!runOptions.listTargets) {
-    result = result.filter((p) => p.refresh || !ledgerValue.ok.has(String(p.id)));
-  }
-  if (runOptions.maxPages !== undefined) result = result.slice(0, runOptions.maxPages);
-  return result;
-}
-
-function matchesSpecialty(wanted, key, title) {
-  return wanted.split(",").some((w) => {
-    const s = w.trim().toLowerCase();
-    return s === key.replace("directory:", "") || title.toLowerCase().includes(s);
-  });
-}
-
-function parseArgs(args) {
-  const result = {
-    articleIds: [],
-    dataDir: "data",
-    delayMs: 5000,
-    maxOutageMinutes: 240,
-    graphPath: path.resolve("uptodate_directory_graph.json"),
-    maxAttempts: 3,
-    maxConsecutiveFailures: 5,
-    profilePath: DEFAULT_PROFILE,
-    scope: "clinical",
-    timeoutMs: 60_000,
-  };
-  const value = (i) => {
-    if (args[i + 1] === undefined || args[i + 1].startsWith("--")) throw new Error(`${args[i]} needs a value`);
-    return args[i + 1];
-  };
-  for (let i = 0; i < args.length; i += 1) {
-    const a = args[i];
-    if (a === "--help" || a === "-h") result.help = true;
-    else if (a === "--scope") result.scope = value(i++);
-    else if (a === "--specialty") result.specialty = value(i++);
-    else if (a === "--directory-id") result.directoryId = Number(value(i++));
-    else if (a === "--article-id") result.articleIds.push(value(i++));
-    else if (a === "--max-pages") result.maxPages = Number(value(i++));
-    else if (a === "--limit") result.limit = Number(value(i++));
-    else if (a === "--delay-ms") result.delayMs = Number(value(i++));
-    else if (a === "--timeout-ms") result.timeoutMs = Number(value(i++));
-    else if (a === "--data-dir") result.dataDir = value(i++);
-    else if (a === "--graph") result.graphPath = path.resolve(value(i++));
-    else if (a === "--profile-dir") result.profilePath = path.resolve(value(i++));
-    else if (a === "--max-attempts") result.maxAttempts = Number(value(i++));
-    else if (a === "--max-consecutive-failures") result.maxConsecutiveFailures = Number(value(i++));
-    else if (a === "--refresh-older-than-days") result.refreshOlderThanDays = Number(value(i++));
-    else if (a === "--retry-failed") result.retryFailed = true;
-    else if (a === "--max-outage-minutes") result.maxOutageMinutes = Number(value(i++));
-    else if (a === "--block-assets") result.blockAssets = true;
-    else if (a === "--no-graphics") result.noGraphics = true;
-    else if (a === "--list-targets") result.listTargets = true;
-    else if (a === "--headed") result.headed = true;
-    else throw new Error(`Unknown argument: ${a} (see --help)`);
-  }
-  if (![...SCOPE_ORDER, "all", "discovered"].includes(result.scope)) throw new Error(`Unknown --scope ${result.scope}`);
-  if (!Number.isInteger(result.delayMs) || result.delayMs < 1000) throw new Error("--delay-ms must be ≥ 1000");
-  for (const k of ["maxPages", "limit", "directoryId"]) {
-    if (result[k] !== undefined && (!Number.isInteger(result[k]) || result[k] < 1)) throw new Error(`--${k} must be a positive integer`);
-  }
-  return result;
-}
-
 function printHelp() {
   console.log(`
 MediLib UpToDate capture crawler (raw HTML + references → data/raw/<id>.json.gz)
 
-Select pages (default: --scope clinical):
-  --scope S              clinical | whatsnew | patient | calculators | drugs | all | discovered
-  --specialty NAMES      with clinical: comma-separated specialty names or directory ids
-  --directory-id ID      every article under one map directory
-  --article-id ID        one page (repeatable); also accepts "139914,139915"
+Settings come from crawler.config.jsonc; these flags override them.
+
+Select pages (a selection on the command line replaces the config's selection):
+  --section S            all | clinical | whatsnew | patient | calculators | drugs | discovered (repeatable)
+  --specialty NAME|ID    a clinical specialty (repeatable), e.g. "Cardiovascular Medicine" or 8
+  --directory ID|PATH    every page under one map directory (repeatable), e.g. 683 or "Allergy and Immunology > Anaphylaxis"
+  --article ID           one page (repeatable); also accepts "139914,139915"
+  --all-specialty-topics with --specialty: also take topics that the map lists first under another specialty
+  --from ID|TITLE|GROUP  start the selected plan at this page or specialty/directory
+  --plan                 print the selected pages (done/todo) and exit
 
 Run control:
   --limit N              stop after capturing N pages in this run (graphics count)
   --max-pages N          only plan the first N pages (graphics are added on top)
-  --delay-ms N           pause between pages, ≥ 1000 (default 5000)
-  --max-outage-minutes N stop if the site stays unreachable this long (default 240)
-  --block-assets         skip images/fonts/CSS/analytics (faster, but less like a normal browser)
-  --no-graphics          do not follow graphic links
+  --delay-ms N           pause between pages, ≥ 1000 (default 5000, plus up to 2000 random)
+  --retry-failed         retry pages that already failed max_attempts times (default 3)
   --refresh-older-than-days N   re-capture pages captured more than N days ago
-  --retry-failed         retry pages that already failed --max-attempts times (default 3)
-  --list-targets         print the plan and exit
+  --no-graphics          do not follow graphic links
   --data-dir DIR         default: data
-  --headed               show the browser (needs a display)
+  --name NAME            your crawler name (recorded with every page)
+  --config FILE          default: crawler.config.jsonc
+  --headed               show the browser window
+  --browser B            auto | chrome | msedge | chromium (default auto)
+  --no-keep-awake        allow the computer to sleep
 
-Exit codes: 0 done · 3 login lost · 4 too many failures in a row · 5 site unreachable too long · 130 stopped.
+Exit codes: 0 done · 2 bad settings · 3 login lost · 4 blocked (too many failures) · 5 no connection · 130 stopped.
+Rerunning the same command always continues where it stopped.
 `);
 }
