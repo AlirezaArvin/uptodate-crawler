@@ -1,16 +1,17 @@
 {
   "name": "medilib-uptodate-crawler",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
-  "description": "Resumable authenticated crawler for MediLib UpToDate article text",
+  "description": "Resumable, browser-based capture of MediLib UpToDate pages with an offline parser for RAG",
   "scripts": {
-    "crawl:articles": "node crawl_uptodate_articles.mjs",
-    "crawl:anaphylaxis": "node crawl_uptodate_articles.mjs --directory-id 683 --output-dir anaphylaxis_articles_standalone",
-    "list:anaphylaxis": "node crawl_uptodate_articles.mjs --directory-id 683 --list-targets"
+    "crawl": "node crawl.mjs",
+    "crawl:anaphylaxis": "node crawl.mjs --directory-id 683",
+    "map": "node crawl_map.mjs",
+    "parse": "python parse_pages.py"
   },
   "dependencies": {
-    "playwright": "latest"
+    "playwright": "^1.65.1"
   },
   "engines": {
     "node": ">=20"

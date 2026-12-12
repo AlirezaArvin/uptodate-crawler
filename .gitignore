@@ -1,6 +1,15 @@
+# Login session: password-equivalent, never commit
 .medilib-browser-profile/
+medilib_cookies.json
+*cookies*.json
+*cookies*.txt
+
+# Crawl output and working files
+data/
+*.checkpoint.json
 *.tmp
+map_history/graph-*.json.gz
+
 node_modules/
-uptodate_articles_*/
-anaphylaxis_articles_standalone/
-all_uptodate_articles/
+.venv/
+__pycache__/
