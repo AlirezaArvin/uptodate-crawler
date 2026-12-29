@@ -18,6 +18,35 @@ offline. A parsing mistake is fixed by re-running the parser, never by crawling 
 > Crawl from a computer **in Iran with VPN off**: ArvanCloud (MediLib's CDN) blocks foreign
 > IPs after a few pages. Background: [docs/SERVER_CRAWL_FINDINGS_AND_LOCAL_DECISION.md](docs/SERVER_CRAWL_FINDINGS_AND_LOCAL_DECISION.md).
 
+## Team crawling: coordinator checklist
+
+People who only crawl need **[GUIDE.md](GUIDE.md)** and nothing else. It's one command-line pipeline:
+`npm run setup` (installs, asks the name) → export cookies →
+`npm run login medilib_cookies.json` → `npm run crawl N` daily (continues where that
+part stopped) → send the zipped `data/` folder.
+Rules for AI agents working in the folder are in [CLAUDE.md](CLAUDE.md).
+
+1. **Split the parts.** `npm run parts` shows the numbered list; send each person their number(s);
+   `npm run list` adds estimated crawl days. Parts never overlap: a topic listed under several
+   specialties belongs to the first one. Give each person one or more numbers, one MediLib account
+   each. Keep the assignment in a shared note.
+2. **Send the code**, without data or logins:
+   `git archive --format zip -o uptodate-crawler.zip HEAD` (only committed files: no `data/`,
+   no `.medilib-browser-profile/`, no cookies, no `crawler.config.jsonc`). Send it with GUIDE.md.
+3. **Fixed rules, enforced in code:** at most **500 page loads per day per data folder**
+   (`MAX_DAILY_LIMIT`; every request counts: captured, failed, login or network error; changing the
+   name doesn't reset it) and **60–90 s between pages** (`delay_ms` can't go below 30 s), so a
+   day's 500 pages take about 10 hours. Change `MAX_DAILY_LIMIT` / `MIN_DELAY_MS` in
+   `lib/config.mjs` only if MediLib agrees. What the code can't enforce: one account on one computer
+   with one data folder. Ask everyone to keep to that.
+4. **Collect and merge** weekly: each person sends `data_<name>_<date>.zip`. Unzip each into
+   `incoming/<name>/` (git-ignored) and run
+   `npm run merge -- incoming/sara incoming/reza` (repeatable: later zips only add new pages), then
+   `npm run verify`, `npm run parse`, `npm run export`. Pages that two people captured (shared
+   graphics) are kept once.
+5. **If someone reports "refused right after logging in":** that account is likely restricted.
+   Ask MediLib before that person crawls again.
+
 ## 1. Install (once per computer)
 
 You need **Node.js 20+** ([nodejs.org](https://nodejs.org)), **Google Chrome** (or Microsoft Edge),
@@ -35,14 +64,18 @@ Playwright's own browser download is not available from Iran.
 
 ## 2. Log in (once; the session lasts months)
 
-MediLib login needs a phone number, reCAPTCHA and an SMS code, so you log in yourself and hand
-the session to the crawler:
+MediLib login needs a phone number, reCAPTCHA and an SMS code, so you log in yourself:
+
+**Easiest:** `npm run login` opens a browser window on medilib.ir; log in there, press Enter.
+The crawler then checks full-article access.
+
+**Or** hand over the session of your normal browser:
 
 1. In your normal browser, log in to medilib.ir and open any UpToDate article.
 2. With the **Cookie-Editor** extension: Export → JSON → save as `medilib_cookies.json` in the project folder.
-3. `npm run login -- medilib_cookies.json` → it checks full-article access and deletes the file.
+3. `npm run login medilib_cookies.json` → it checks full-article access and deletes the file.
 
-`npm run login` without a file just checks that the session still works.
+`npm run check-login` just checks that the session still works.
 Don't press "log out" in that browser afterwards. `.medilib-browser-profile/` now holds the
 session: treat it like a password (it is git-ignored, never share it).
 
@@ -95,8 +128,17 @@ npm run crawl            # crawls your selection; rerun the same command to cont
 npm run status           # progress per specialty/directory, next page, errors, time left
 ```
 
-* Pages come one at a time with a 5–7 s pause; each topic's graphics (tables, figures, algorithms,
+* Pages come one at a time with a 60–90 s pause (minimum 30 s), so 500 pages take about 10 hours; each topic's graphics (tables, figures, algorithms,
   pictures) are captured right after it, with images embedded.
+* **Daily limit:** at most `daily_limit` page loads per day from this data folder (default and maximum
+  500, articles and graphics together, every request counts), counted from the ledger, so restarts and
+  name changes don't reset it. The crawler stops at the limit (exit 6);
+  run it again the next day.
+* **Shutdowns and network problems are safe:** every page and ledger line is written to disk before
+  the next one starts (with fsync), so a forced shutdown or power cut loses at most the page being
+  loaded. At startup the crawler checks that every captured page's file is really there, removes
+  half-written files, ignores a lock left by a run from before a restart, and waits for the internet
+  if it is not up yet. If the browser crashes (e.g. after the laptop sleeps) it is restarted.
 * **Stopping and continuing:** Ctrl+C stops after the current page (twice: immediately). Closing the
   terminal, a crash or a power cut lose at most the current page. `npm run crawl` always continues
   where it stopped: the ledger `data/ledger.jsonl` records every captured page.
@@ -112,17 +154,23 @@ What happens when things go wrong:
 | situation | what the crawler does | what you do |
 |---|---|---|
 | Internet/Wi-Fi drops, VPN switches, laptop wakes up | waits (1 min, then longer, up to `max_outage_minutes` = 4 h) and retries the same page | nothing; or Ctrl+C and rerun later |
-| Site refuses (HTTP 403/429/5xx, check page does not clear) | backs off 1, 2, 4… min; after 5 failures in a row pauses 30 min (up to 3 times) | if it ends with **exit 4**: wait an hour or two, turn VPN off, raise `delay_ms` (e.g. 10000), rerun |
-| Login lost (expired, logged out, account used elsewhere) | stops with **exit 3** | `npm run login -- medilib_cookies.json` with fresh cookies, rerun |
+| Site refuses (HTTP 403/429/5xx, check page does not clear) | backs off 1, 2, 4… min; after 5 failures in a row pauses 30 min (up to 3 times) | if it ends with **exit 4**: wait an hour or two, turn VPN off, rerun |
+| Redirect to NoAccess or the login page | stops **immediately** with **exit 3**, no further requests | check you can open a full article in your own browser; then `npm run login`, rerun once. Refused again → stop and ask MediLib |
+| Daily limit reached | stops with **exit 6** | rerun tomorrow |
 | A single page keeps failing | skipped after 3 attempts (`max_attempts`) | later: `npm run crawl -- --retry-failed`; details: `npm run status -- --errors` |
 | You start a second crawler on the same folder | refuses (lock file `data/.lock`) | use one crawler per data folder |
 
-Exit codes: 0 done · 2 bad settings · 3 login lost · 4 blocked · 5 no connection · 130 stopped by you.
+Exit codes: 0 done · 2 bad settings · 3 no access / login lost · 4 blocked · 5 no connection · 6 daily limit · 130 stopped by you.
+
+**Health check:** `npm run verify` checks every captured page offline: the file is readable and matches the
+ledger, the page is complete for its kind (text, sections, references, figure images), its graphics are
+captured, and the parser keeps all its text. `npm run verify -- --fix` marks broken pages so the next crawl
+captures them again. Run it before each new round and before merging.
 
 ## 5. Merge everyone's data
 
 Each person sends their `data/` folder (zip it; `raw/` and `ledger.jsonl` are what matter; `parsed/`
-can be rebuilt). One person merges:
+can be rebuilt). One person merges (a folder that contains `data/` works too):
 
 ```bash
 npm run merge -- ../from_sara/data ../from_reza/data        # into your own data/

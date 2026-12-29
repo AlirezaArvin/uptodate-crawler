@@ -19,3 +19,8 @@ crawler.config.jsonc
 # Other people's data folders copied in for merging
 data*/
 merged*/
+*.log
+
+# Friends' zips unpacked for merging
+incoming/
+.DS_Store

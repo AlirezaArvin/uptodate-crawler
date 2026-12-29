@@ -10,10 +10,12 @@ import { SiteMap } from "../lib/plan.mjs";
 const { options, rest } = loadOptions(process.argv.slice(2), { allowUnknown: true });
 const map = SiteMap.load(options.map_file);
 const pad = (v, n) => String(v).padStart(n);
-const GRAPHICS_PER_PAGE = 3; // rough average, for time estimates only
-const estimate = (pages) => {
-  const seconds = pages * (1 + GRAPHICS_PER_PAGE) * (3.5 + (options.delay_ms + options.delay_jitter_ms / 2) / 1000);
-  return seconds > 86_400 ? `${(seconds / 86_400).toFixed(1)} d` : `${(seconds / 3600).toFixed(1)} h`;
+// Rough averages for estimates only: clinical articles had ~4.6 graphics each so far;
+// drug, patient and calculator pages have few.
+const LOADS_PER_PAGE = { clinical: 5.6, default: 1.5 };
+const estimate = (pages, kind = "clinical") => {
+  const days = (pages * (LOADS_PER_PAGE[kind] ?? LOADS_PER_PAGE.default)) / options.daily_limit;
+  return days < 1 ? "<1 day" : `${Math.ceil(days)} days`;
 };
 
 const dirFlag = rest.indexOf("--dir");
@@ -35,21 +37,21 @@ if (dirFlag >= 0) {
   for (const d of found) console.log(`${pad(d.id, 6)}  ${pad(d.articles, 5)} pages  ${d.path}`);
   console.log(`\nUse an id in crawler.config.jsonc → "directories": [${found[0]?.id ?? 683}]`);
 } else {
-  console.log("Sections (value for \"sections\"):            pages   est. time incl. graphics");
+  console.log(`Sections (value for "sections"):            pages   est. crawl days at ${options.daily_limit} loads/day`);
   let total = 0;
   for (const [section, label] of [["clinical", "Clinical topics"], ["whatsnew", "What's new"], ["patient", "Patient education"], ["calculators", "Calculators"], ["drugs", "Drug information"]]) {
     const n = section === "clinical" ? map.specialties.reduce((s, x) => s + x.own.length, 0) : map.sectionArticles(section).length;
     total += n;
-    console.log(`  ${section.padEnd(12)} ${label.padEnd(28)} ${pad(n, 6)}   ${estimate(n)}`);
+    console.log(`  ${section.padEnd(12)} ${label.padEnd(28)} ${pad(n, 6)}   ${estimate(n, section)}`);
   }
-  console.log(`  ${"all".padEnd(12)} ${"".padEnd(28)} ${pad(total, 6)}   ${estimate(total)}`);
+  console.log(`  ${"all".padEnd(12)} ${"".padEnd(28)} ${pad(total, 6)}`);
   console.log("\nClinical specialties (value for \"specialties\": name or id).");
   console.log("'own' = topics counted under this specialty when splitting (each topic belongs to the first");
   console.log("specialty that lists it); 'all' = every topic the specialty lists.\n");
-  console.log("    id    own    all   est. time   specialty");
+  console.log("    id    own    all   est. days   specialty");
   for (const s of map.specialties) {
     console.log(`  ${pad(s.id, 4)} ${pad(s.own.length, 6)} ${pad(s.all.length, 6)}   ${estimate(s.own.length).padStart(8)}   ${s.title}`);
   }
-  console.log(`\nMap generated ${map.graph.generated_at}. Time estimates assume ~${GRAPHICS_PER_PAGE} graphics per page at your delay_ms.`);
+  console.log(`\nMap generated ${map.graph.generated_at}. Estimates assume ~4.6 graphics per clinical article.`);
   console.log("Drug information and patient education can be split by directory: npm run list -- --dir 10   (or --dir 3)");
 }

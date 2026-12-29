@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-// One-time setup on macOS, Windows or Linux:  npm run setup
+// One-time setup on macOS, Windows or Linux:
+//   npm run setup          for crawling (Node packages, browser check, your name)
+//   npm run setup-parser   also Python + parser packages (only the coordinator needs this)
 //   1. npm install (Playwright)          3. Python venv + parser packages
 //   2. Chromium for Playwright           4. crawler.config.jsonc from the example
 // Uses only Node built-ins, so it works before `npm install`.
@@ -63,10 +65,11 @@ if (browser) {
   );
 }
 
-// Python 3.9+ for the parser.
+// Python 3.9+ for the parser (only the coordinator needs it; crawling works without).
+const crawlerOnly = !process.argv.includes("--parser");
 const candidates = win ? [["py", ["-3"]], ["python", []], ["python3", []]] : [["python3", []], ["python", []]];
 let python = null;
-for (const [cmd, pre] of candidates) {
+for (const [cmd, pre] of crawlerOnly ? [] : candidates) {
   const r = spawnSync(cmd, [...pre, "-c", "import sys; print('%d.%d' % sys.version_info[:2])"], { encoding: "utf8", shell: win });
   const v = (r.stdout ?? "").trim();
   if (r.status === 0 && /^3\.(9|[1-9]\d)$/.test(v)) {
@@ -74,7 +77,9 @@ for (const [cmd, pre] of candidates) {
     break;
   }
 }
-if (!python) {
+if (crawlerOnly) {
+  console.log("\n→ Skipping Python (only needed to parse the data: npm run setup-parser).");
+} else if (!python) {
   console.error(
     "\n✗ Python 3.9+ not found. Install it (macOS: `brew install python` or python.org; Windows: python.org, tick " +
       "\"Add python.exe to PATH\"; Linux: `sudo apt install python3 python3-venv`), then rerun `npm run setup`.\n" +
@@ -89,20 +94,30 @@ if (!python) {
 }
 
 if (!fs.existsSync(CONFIG_FILE)) {
-  const name = (os.userInfo().username || "crawler").replace(/[^\w.-]/g, "").slice(0, 40) || "crawler";
-  const text = fs.readFileSync(CONFIG_EXAMPLE, "utf8").replace(/"crawler_name":\s*"[^"]*"/, `"crawler_name": "${name}"`);
-  fs.writeFileSync(CONFIG_FILE, text);
-  console.log(`\n→ Created ${CONFIG_FILE} (crawler_name "${name}"). Edit it to choose what you crawl.`);
+  // Only the name is saved; the part is given with every crawl (npm run crawl 3).
+  const { writeConfig } = await import("./choose.mjs");
+  const readline = await import("node:readline");
+  const rl = readline.createInterface({ input: process.stdin, terminal: false });
+  const lines = rl[Symbol.asyncIterator]();
+  let name = "";
+  while (!/^[\w.-]{1,40}$/.test(name)) {
+    process.stdout.write("\nYour name, in English letters without spaces (e.g. sara or reza.k): ");
+    const { value, done } = await lines.next();
+    if (done) break;
+    name = value.trim();
+  }
+  rl.close();
+  if (!name) name = (os.userInfo().username || "crawler").replace(/[^\w.-]/g, "").slice(0, 40) || "crawler";
+  writeConfig({ name, select: {} });
+  console.log(`\n→ Saved your name "${name}" in ${CONFIG_FILE}.`);
 } else {
   console.log(`\n→ ${CONFIG_FILE} already exists (kept).`);
 }
 
 console.log(`
 Setup complete. Next:
-  1. Log in to medilib.ir in your normal browser, export cookies with Cookie-Editor
-     (Export → JSON) into this folder as medilib_cookies.json, then:
-        npm run login -- medilib_cookies.json
-  2. Choose what to crawl in ${CONFIG_FILE}  (ideas: npm run list)
-  3. npm run crawl          (rerun any time to continue)
+  1. Export your MediLib cookies to medilib_cookies.json in this folder (GUIDE.md, step 4), then
+        npm run login medilib_cookies.json
+  2. npm run crawl N      (N = your part number; npm run parts shows the list)
      npm run status         (progress)
 `);

@@ -16,12 +16,12 @@ import zlib from "node:zlib";
 import { hasSelection, loadOptions } from "./lib/config.mjs";
 import { keepAwake } from "./lib/keepawake.mjs";
 import {
-  AuthError, BlockedError, ChallengeError, IncompleteError, NetworkError,
+  AuthError, BlockedError, ChallengeError, IncompleteError, NetworkError, StuckError, withTimeout, BROWSER_GONE,
   BASE_URL, classifyUrl, formatDuration, launchBrowser, openPage,
   siteReachable, sleep, verifyRobots, writeFileAtomic,
 } from "./lib/medilib.mjs";
-import { SiteMap, buildPlan } from "./lib/plan.mjs";
-import { acquireLock, appendLedger, loadLedger } from "./lib/store.mjs";
+import { SiteMap, applyParts, buildPlan } from "./lib/plan.mjs";
+import { LOAD_STATUSES, acquireLock, appendLedger as appendLedgerFile, loadLedger, localDay } from "./lib/store.mjs";
 
 let options;
 try {
@@ -36,8 +36,8 @@ if (options.help) {
 }
 if (!hasSelection(options)) {
   console.error(
-    "Nothing selected to crawl. Set sections / specialties / directories / articles in crawler.config.jsonc\n" +
-      "(run `npm run setup` to create it), or pass e.g. --specialty \"Cardiovascular Medicine\". See `npm run crawl -- --help`.",
+    "Which part? Give its number, e.g.  npm run crawl 3\n" +
+      "(the numbered list of parts: npm run parts).",
   );
   process.exit(2);
 }
@@ -52,7 +52,23 @@ let ledger;
 let plan;
 try {
   map = SiteMap.load(options.map_file);
+  if (options.part !== undefined) options.part_labels = applyParts(map, options);
   ledger = await loadLedger(ledgerPath);
+  // A capture is only "done" if its file is really there (a forced shutdown can leave a
+  // ledger line without a usable file): otherwise it is captured again.
+  let broken = 0;
+  for (const [id, rec] of ledger.ok) {
+    const st = await fs.stat(path.join(dataDir, rec.file ?? `raw/${id}.json.gz`)).catch(() => null);
+    if (!st || st.size < 100) {
+      ledger.ok.delete(id);
+      broken += 1;
+    }
+  }
+  if (broken) console.log(`${broken} captured pages have a missing or empty file: they will be captured again.`);
+  // Leftover temporary files from an interrupted write.
+  for (const name of await fs.readdir(rawDir).catch(() => [])) {
+    if (name.endsWith(".tmp")) await fs.rm(path.join(rawDir, name), { force: true });
+  }
   plan = buildPlan(map, options, ledger, { includeDone: Boolean(options.list_targets) });
 } catch (error) {
   console.error(error.message);
@@ -70,9 +86,44 @@ if (options.list_targets) {
   process.stdout.write(lines.join(""), () => process.exit(0));
   await new Promise(() => {});
 }
-if (plan.length === 0) {
+// Graphics of already-captured pages that are still missing (a run stopped between a page
+// and its graphics, or a graphic failed): they go first.
+const pendingGraphics = [];
+if (options.graphics) {
+  const seen = new Set();
+  for (const rec of ledger.ok.values()) {
+    if (rec.kind === "graphic") continue;
+    for (const g of rec.links?.graphics ?? []) {
+      const gid = String(g);
+      if (ledger.ok.has(gid) || seen.has(gid)) continue;
+      if ((ledger.failures.get(gid) ?? 0) >= options.max_attempts && !options.retry_failed) continue;
+      seen.add(gid);
+      pendingGraphics.push({
+        id: g, title: `graphic of ${rec.id}`, url: `${BASE_URL}/uptodate/show/${g}`,
+        section: rec.section, group: rec.group, parent: rec.id,
+      });
+    }
+  }
+}
+if (plan.length === 0 && pendingGraphics.length === 0) {
   console.log("Nothing to do: every selected page is already captured. (See `npm run status`.)");
   process.exit(0);
+}
+
+// Page loads per calendar day from this data folder, whatever the crawler name: every
+// request counts (captured, failed, login problem, network error), so the limit is strict.
+const usage = ledger.perDay;
+const usedToday = () => usage.get(localDay()) ?? 0;
+async function appendLedger(file, entry) {
+  await appendLedgerFile(file, entry);
+  if (LOAD_STATUSES.includes(entry.status)) usage.set(localDay(), usedToday() + 1);
+}
+// The command to run again (with the same part numbers).
+const again = `npm run crawl${options.part !== undefined ? ` ${String(options.part).split(",").join(" ")}` : ""}`;
+if (options.daily_limit && usedToday() >= options.daily_limit) {
+  console.log(`Daily limit reached: ${usedToday()} of ${options.daily_limit} page loads already used today (${localDay()}).`);
+  console.log(`Run \`${again}\` again tomorrow; it continues where it stopped.`);
+  process.exit(6);
 }
 
 let releaseLock;
@@ -85,25 +136,40 @@ try {
 await fs.mkdir(historyDir, { recursive: true });
 
 console.log(`Crawler: ${options.crawler_name}   data: ${dataDir}   config: ${options.config_path ?? "(none)"}`);
+if (options.part_labels) console.log(`Part: ${options.part_labels.join(" + ")}`);
 console.log(`Selected pages still to capture: ${plan.length} (+ their graphics); already captured in this data folder: ${ledger.ok.size}`);
-console.log(`Starting at: ${plan[0].id} "${plan[0].title}" [${plan[0].group}]`);
+if (pendingGraphics.length) console.log(`Missing graphics of already-captured pages, fetched first: ${pendingGraphics.length}`);
+if (plan.length) console.log(`Starting at: ${plan[0].id} "${plan[0].title}" [${plan[0].group}]`);
+if (options.daily_limit) console.log(`Daily limit: ${usedToday()} of ${options.daily_limit} page loads used today; this run stops at the limit.`);
 console.log("Press Ctrl+C once to stop after the current page (twice to quit immediately).\n");
 if (options.keep_awake) keepAwake();
 
-const { context, page } = await launchBrowser({
+const browserOptions = {
   profilePath: options.profile_dir, headless: !options.headed, blockThirdParty: Boolean(options.block_assets),
   browser: options.browser,
-}).catch((error) => {
+};
+let { context, page } = await launchBrowser(browserOptions).catch((error) => {
   console.error(error.message);
   releaseLock();
   process.exit(2);
 });
+let browserRestarts = 0;
+/** The browser crashed or was closed (sleep, low memory): start a new one. */
+async function restartBrowser(reason) {
+  browserRestarts += 1;
+  console.error(`  the browser stopped (${reason.split("\n")[0]}): restarting it (${browserRestarts})`);
+  await context.close().catch(() => {});
+  await sleep(5000);
+  ({ context, page } = await launchBrowser(browserOptions));
+}
 let stopRequested = false;
 const requestStop = () => {
   if (stopRequested) {
     console.log("\nQuitting now. Progress up to the last finished page is saved.");
     releaseLock();
-    process.exit(130);
+    context.close().catch(() => {}).finally(() => process.exit(130));
+    setTimeout(() => process.exit(130), 3000).unref();
+    return;
   }
   console.log("\nStopping after the current page; progress is saved. (Ctrl+C again to quit now.)");
   stopRequested = true;
@@ -122,8 +188,33 @@ let exitReason = "";
 const stats = { captured: 0, graphics: 0, failed: 0, skipped: 0, started: Date.now() };
 let lastItem = null;
 try {
-  await verifyRobots(page, ["/uptodate/show/", "/uptodate/"]);
-  const queue = plan.map((item) => ({ ...item, parent: null }));
+  // At start the laptop may just have woken up or have no internet yet: wait for it.
+  let startAttempts = 0;
+  while (true) {
+    startAttempts += 1;
+    try {
+      await verifyRobots(page, ["/uptodate/show/", "/uptodate/"]);
+      break;
+    } catch (error) {
+      if (!(error instanceof NetworkError || error instanceof ChallengeError || BROWSER_GONE.test(error.message))) throw error;
+      console.error(`✗ cannot reach medilib.ir yet (${error.message.split("\n")[0]})`);
+      if (error instanceof ChallengeError && startAttempts >= 5) {
+        exitCode = 4;
+        exitReason = "the ArvanCloud check page does not clear (is medilib.ir going through a VPN?)";
+        break;
+      }
+      if (BROWSER_GONE.test(error.message)) await restartBrowser(error.message);
+      if (!(await waitForSite())) {
+        if (!stopRequested) {
+          exitCode = 5;
+          exitReason = `the site was unreachable for over ${options.max_outage_minutes} minutes`;
+        }
+        break;
+      }
+    }
+  }
+  if (exitCode || stopRequested) throw new Error("__stop__");
+  const queue = [...pendingGraphics, ...plan.map((item) => ({ ...item, parent: null }))];
   const queued = new Set(queue.map((item) => String(item.id)));
   let consecutiveFailures = 0;
   let cooldowns = 0;
@@ -132,6 +223,11 @@ try {
   while (queue.length > 0 && !stopRequested) {
     if (options.limit && stats.captured >= options.limit) {
       exitReason = `reached the limit of ${options.limit} pages`;
+      break;
+    }
+    if (options.daily_limit && usedToday() >= options.daily_limit) {
+      exitCode = 6;
+      exitReason = `the daily limit of ${options.daily_limit} page loads is reached for ${localDay()}`;
       break;
     }
     const item = queue.shift();
@@ -151,7 +247,10 @@ try {
 
     const started = Date.now();
     try {
-      const capture = await capturePage(page, item);
+      // Watchdog: no single page may take longer than this, whatever hangs inside the browser.
+      const limit = 2 * options.timeout_ms + 90_000;
+      const capture = await withTimeout(capturePage(page, item), limit, () =>
+        new StuckError(`page did not finish within ${Math.round(limit / 1000)} s`));
       const record = await saveCapture(capture, item);
       ledger.ok.set(id, record);
       ledger.failures.delete(id);
@@ -180,6 +279,26 @@ try {
           `| done ${stats.captured}, queue ${pending}, ~${formatDuration(rate * pending)} left`,
       );
     } catch (error) {
+      if (stopRequested) {
+        console.error(`  ${id} was interrupted by the stop: not counted as a failure`);
+        break;
+      }
+      if (BROWSER_GONE.test(error.message)) {
+        // Not the page's fault: restart the browser and retry the same page.
+        if (browserRestarts >= 10) throw error;
+        await restartBrowser(error.message);
+        queue.unshift(item);
+        continue;
+      }
+      if (error instanceof StuckError || error instanceof NetworkError) {
+        // The tab may be frozen: replace it so the next page starts clean.
+        await page.close().catch(() => {});
+        try {
+          page = await context.newPage();
+        } catch (e) {
+          await restartBrowser(e.message);
+        }
+      }
       // A timeout while the site still answers is this page's problem (very slow or stuck),
       // not an outage: count it as a page failure so it cannot be retried forever.
       const outage = error instanceof NetworkError && !(await siteReachable());
@@ -203,17 +322,12 @@ try {
         // A login problem is not the page's fault: it does not count toward max_attempts.
         console.error(`✗ ${id}: ${error.message}`);
         await appendLedger(ledgerPath, { id, url: item.url, status: "auth", error: error.message, crawler: options.crawler_name, at: new Date().toISOString() });
-        // One fresh check before stopping: a single odd redirect should not end a run.
-        await pause(30_000);
-        if (stopRequested || !(await checkLogin(page))) {
-          if (!stopRequested) {
-            exitCode = 3;
-            exitReason = "the login session is no longer valid (expired, logged out, or the account is used elsewhere)";
-          }
-          break;
-        }
-        queue.unshift(item);
-        continue;
+        // Stop at once: no retry and no further requests, so a restricted account is
+        // never pushed further. The page stays in the plan for the next run.
+        exitCode = 3;
+        exitReason = `the site redirected ${id} to ${new URL(page.url()).pathname} (no access / login): ` +
+          "the session was ended or the account is restricted";
+        break;
       }
       stats.failed += 1;
       consecutiveFailures += 1;
@@ -254,8 +368,10 @@ try {
     if (queue.length === 0) exitReason = "done";
   }
 } catch (error) {
-  exitCode = 1;
-  exitReason = `unexpected error: ${error.stack ?? error.message}`;
+  if (error.message !== "__stop__") {
+    exitCode = 1;
+    exitReason = `unexpected error: ${error.stack ?? error.message}`;
+  }
 } finally {
   await context.close().catch(() => {});
 }
@@ -266,14 +382,17 @@ console.log(
 );
 if (lastItem) console.log(`Last finished page: ${lastItem.id} "${lastItem.title}" [${lastItem.group}]`);
 if (stopRequested && !exitReason) exitReason = "stopped by you";
-if (exitReason === "done") console.log("All selected pages are done. Next: npm run parse (or merge with your friends first).");
+if (exitReason === "done") console.log("All pages of this part are done! Send your data folder to the coordinator (GUIDE.md, step 6).");
 else if (exitReason) console.log(`Stopped because ${exitReason}.`);
 const advice = {
-  3: "Log in again in your browser, export the cookies, run `npm run login -- medilib_cookies.json`, then `npm run crawl`.",
-  4: "Wait an hour or two (or switch network: no VPN), then run `npm run crawl` again. Consider a larger delay_ms.",
-  5: "Check your internet connection (and turn a VPN off), then run `npm run crawl` again.",
+  3: "Check in Chrome that you can open a full article. If you can, export the cookies again and run\n" +
+    `\`npm run login medilib_cookies.json\`, then \`${again}\`. If it stops again right away, or you cannot open\n` +
+    "an article, the account is restricted: stop and tell the coordinator.",
+  4: `Wait a few hours (and turn the VPN off for medilib.ir), then run \`${again}\` again. If it repeats, tell the coordinator.`,
+  6: `Run \`${again}\` again tomorrow: it continues where it stopped.`,
+  5: `Check your internet connection (and turn the VPN off for medilib.ir), then run \`${again}\` again.`,
 };
-if (exitReason !== "done") console.log(advice[exitCode] ?? "Run `npm run crawl` again any time: it continues where it stopped. `npm run status` shows progress.");
+if (exitReason !== "done") console.log(advice[exitCode] ?? `Run \`${again}\` again any time: it continues where it stopped.`);
 releaseLock();
 process.exit(exitCode || (stopRequested ? 130 : 0));
 
@@ -300,7 +419,7 @@ async function capturePage(pageHandle, item) {
       const src = img.getAttribute("src") || img.getAttribute("data-src") || "";
       if (!src || src.startsWith("data:")) continue;
       try {
-        const response = await fetch(new URL(src, location.href), { credentials: "include" });
+        const response = await fetch(new URL(src, location.href), { credentials: "include", signal: AbortSignal.timeout(20_000) });
         const blob = await response.blob();
         if (!response.ok || !blob.type.startsWith("image/")) throw new Error(String(response.status));
         const dataUrl = await new Promise((resolve, reject) => {
@@ -432,14 +551,6 @@ async function waitForSite() {
   return false;
 }
 
-async function checkLogin(pageHandle) {
-  try {
-    await openPage(pageHandle, `${BASE_URL}/uptodate/show/392`, { timeoutMs: options.timeout_ms });
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 function printHelp() {
   console.log(`
@@ -448,6 +559,8 @@ MediLib UpToDate capture crawler (raw HTML + references → data/raw/<id>.json.g
 Settings come from crawler.config.jsonc; these flags override them.
 
 Select pages (a selection on the command line replaces the config's selection):
+  --part N               a numbered part (npm run parts), e.g. --part 3 or --part 10,12,16;
+                         also just numbers: npm run crawl 3   /   npm run crawl 10 12 16
   --section S            all | clinical | whatsnew | patient | calculators | drugs | discovered (repeatable)
   --specialty NAME|ID    a clinical specialty (repeatable), e.g. "Cardiovascular Medicine" or 8
   --directory ID|PATH    every page under one map directory (repeatable), e.g. 683 or "Allergy and Immunology > Anaphylaxis"
@@ -459,7 +572,8 @@ Select pages (a selection on the command line replaces the config's selection):
 Run control:
   --limit N              stop after capturing N pages in this run (graphics count)
   --max-pages N          only plan the first N pages (graphics are added on top)
-  --delay-ms N           pause between pages, ≥ 1000 (default 5000, plus up to 2000 random)
+  --delay-ms N           pause between pages, ≥ 30000 (default 60000, plus up to 30000 random)
+  --daily-limit N        page loads per day from this folder (1-500, default 500)
   --retry-failed         retry pages that already failed max_attempts times (default 3)
   --refresh-older-than-days N   re-capture pages captured more than N days ago
   --no-graphics          do not follow graphic links
@@ -470,7 +584,8 @@ Run control:
   --browser B            auto | chrome | msedge | chromium (default auto)
   --no-keep-awake        allow the computer to sleep
 
-Exit codes: 0 done · 2 bad settings · 3 login lost · 4 blocked (too many failures) · 5 no connection · 130 stopped.
+Exit codes: 0 done · 2 bad settings · 3 no access / login lost · 4 blocked (too many failures) · 5 no connection ·
+            6 daily limit reached · 130 stopped.
 Rerunning the same command always continues where it stopped.
 `);
 }

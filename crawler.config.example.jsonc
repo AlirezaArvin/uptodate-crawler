@@ -18,7 +18,7 @@
   //               (`npm run list -- anaphylaxis` finds ids)
   // articles:     single page ids, e.g. [392, "139914,139915"]
   "sections": [],
-  "specialties": ["Allergy and Immunology"],
+  "specialties": [],
   "directories": [],
   "articles": [],
 
@@ -34,15 +34,19 @@
   "graphics": true,
 
   // ---------------------------------------------------------------- pace and safety
-  // Pause between pages (ms) plus a random extra up to delay_jitter_ms.
-  // If you get blocked, raise delay_ms (e.g. 10000).
-  "delay_ms": 5000,
-  "delay_jitter_ms": 2000,
+  // Pause between pages (ms) plus a random extra up to delay_jitter_ms: 60-90 s, so
+  // 500 pages take about 10 hours of crawling. delay_ms cannot be below 30000.
+  "delay_ms": 60000,
+  "delay_jitter_ms": 30000,
   // After this many failures in a row: pause cooldown_minutes, try again; stop after
   // max_cooldowns pauses without success (exit code 4).
   "max_consecutive_failures": 5,
   "cooldown_minutes": 30,
   "max_cooldowns": 3,
+  // At most this many page loads (articles + graphics, successful or not) per calendar day
+  // from this folder. Counted from the ledger, so restarts and shutdowns do not reset it.
+  // Maximum 500 (agreed with MediLib); you may set it lower.
+  "daily_limit": 500,
   // Internet down / site not answering: keep waiting this long before giving up.
   "max_outage_minutes": 240,
   // A page that failed this many times is skipped (retry later with --retry-failed).

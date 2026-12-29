@@ -181,11 +181,13 @@ def chunk_graphic(doc: dict, used_in: list[dict], target: int, max_tokens: int, 
     for fi, fig in enumerate(doc.get("figures", [])):
         title = fig.get("title") or doc["title"]
         extra = []
-        for key, label in (("legend", "Legend"), ("footnotes", "Notes"), ("source", "Source")):
+        if fig.get("image_description"):
+            extra.append(f"**Image description:** {fig['image_description']}")
+        for key, label in (("legend", "Legend"), ("footnotes", "Notes"), ("source", "Source"), ("copyright", "Copyright")):
             if fig.get(key):
                 extra.append(f"**{label}:** " + " ".join(strip_links(b["markdown"]) for b in fig[key]))
         images = fig.get("images", [])
-        has_text = sum(len(b.get("text", "")) for b in fig.get("blocks", [])) > 40
+        has_text = sum(len(b.get("text", "")) for b in fig.get("blocks", [])) > 40 or bool(fig.get("image_description"))
         context = f"{title}\n(UpToDate graphic {doc['id']}" + (
             f"; shown in: {'; '.join(u['title'] for u in used_in[:5])})" if used_in else ")"
         )

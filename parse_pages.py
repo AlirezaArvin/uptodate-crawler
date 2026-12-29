@@ -31,7 +31,7 @@ from urllib.parse import parse_qs, urlparse
 
 from bs4 import BeautifulSoup, NavigableString, Tag
 
-PARSER_VERSION = "1.2.0"
+PARSER_VERSION = "1.4.3"
 SHOW_RE = re.compile(r"/uptodate/show/(\d+(?:,\d+)*)/?$")
 BLOCK_TAGS = {"p", "div", "li", "ul", "ol", "table", "h1", "h2", "h3", "h4", "h5", "h6", "dl", "dt", "dd", "section", "form", "blockquote", "pre"}
 SKIP_TAGS = {"script", "style", "noscript", "button", "select", "option", "input", "textarea"}
@@ -97,6 +97,16 @@ def escape_md(text: str) -> str:
 
 def link_info(a: Tag) -> dict:
     href = a.get("href") or ""
+    # MediLib wraps some outside links: javascript:appAction({... "url":"http://..."})
+    m = re.match(r"javascript:appAction\((.*)\);?\s*$", href, re.S)
+    if m:
+        try:
+            data = json.loads(m.group(1)).get("data") or [{}]
+            href = data[0].get("url") or href
+        except (ValueError, AttributeError, IndexError):
+            pass
+    if href.startswith("javascript:"):
+        href = ""  # e.g. javascript:alert('بدون لینک') ("no link"): plain text
     classes = a.get("class") or []
     info: dict = {}
     if href.startswith('#rid"') or re.match(r"^#rid\d", href):
@@ -261,7 +271,8 @@ def cell_content(cell: Tag) -> tuple[str, str]:
     return "<br>".join(md_parts), " ".join(text_parts)
 
 
-def table_to_grid(table: Tag) -> list[list[str]]:
+def table_to_grid(table: Tag, plain: bool = False) -> list[list[str]]:
+    """Cells as Markdown (default) or as plain text (plain=True), with col/rowspans expanded."""
     rows: list[list[str]] = []
     spans: dict[tuple[int, int], str] = {}
     for r, tr in enumerate(table.find_all("tr")):
@@ -271,7 +282,8 @@ def table_to_grid(table: Tag) -> list[list[str]]:
             while (r, c) in spans:
                 row.append(spans.pop((r, c)))
                 c += 1
-            text = cell_content(cell)[0].replace("|", "\\|").replace("\n", " ")
+            md, txt = cell_content(cell)
+            text = clean(txt) if plain else md.replace("|", "\\|").replace("\n", " ")
             colspan = int(cell.get("colspan", 1) or 1)
             rowspan = int(cell.get("rowspan", 1) or 1)
             for k in range(colspan):
@@ -289,7 +301,7 @@ def table_to_grid(table: Tag) -> list[list[str]]:
 def table_block(table: Tag) -> dict:
     grid = table_to_grid(table)
     width = max((len(r) for r in grid), default=0)
-    plain_lines = [" | ".join(clean(x.replace("<br>", " ").replace("**", "")) for x in r if x) for r in grid]
+    plain_lines = [" | ".join(x for x in r if x) for r in table_to_grid(table, plain=True)]
     if width <= 1:
         # UpToDate often uses one-column tables as formatted lists.
         lines = []
@@ -499,19 +511,48 @@ def parse_dates(root: Tag) -> dict:
     return out
 
 
+def _norm(text: str | None) -> str:
+    return re.sub(r"[^a-z0-9]", "", (text or "").lower())
+
+
 def parse_references(root: Tag, structured) -> list[dict]:
-    items = []
+    """Numbered reference list, merged with the page's structured data (window.topicReferences).
+
+    The structured list is matched to each reference by its citation text, not by position:
+    MediLib leaves out some non-PubMed references (books, websites, personal communications)
+    and, for others, repeats the previous reference's PMID/authors/title. Details are only
+    taken when their title really belongs to that reference.
+    """
     ol = root.find(id="reference") or (root.find(id="references").find("ol") if root.find(id="references") else None)
-    texts = [clean(li.get_text(" ")) for li in ol.find_all("li", recursive=False)] if ol else []
-    structured = structured if isinstance(structured, list) else []
-    for i in range(max(len(texts), len(structured))):
-        s = structured[i] if i < len(structured) and isinstance(structured[i], dict) else {}
+    lis = ol.find_all("li", recursive=False) if ol else []
+    structured = [x for x in structured if isinstance(x, dict)] if isinstance(structured, list) else []
+    keys = [_norm(x.get("description"))[:60] for x in structured]
+    items, cursor = [], 0
+    for i in range(max(len(lis), 0 if lis else len(structured))):
+        li = lis[i] if i < len(lis) else None
+        citation = clean(li.get_text(" ")) if li is not None else clean(structured[i].get("description", ""))
+        key = _norm(citation)[:60]
+        s: dict = {}
+        if li is None:
+            s = structured[i]
+        else:
+            # Look from the expected position onwards (entries can only be missing, not reordered).
+            for j in list(range(cursor, len(structured))) + list(range(0, cursor)):
+                if key and keys[j] and (keys[j] == key or key.startswith(keys[j][:40])):
+                    s = structured[j]
+                    cursor = j + 1
+                    break
+        title = clean(s.get("title", ""))
+        if title and _norm(title)[:30] not in _norm(citation):
+            s, title = {}, ""  # stale details of another reference
         url = s.get("pmid") or None
+        if url and not str(url).startswith("http"):
+            url = None  # "javascript:alert('بدون لینک')" = no link
         pmid = re.search(r"(\d+)\s*/?$", url).group(1) if url and re.search(r"pubmed[^/]*/(\d+)", url) else None
         items.append({k: v for k, v in {
             "n": i + 1,
-            "citation": texts[i] if i < len(texts) else clean(s.get("description", "")),
-            "title": clean(s.get("title", "")) or None,
+            "citation": citation,
+            "title": title or None,
             "authors": clean(s.get("authors", "")) or None,
             "source": clean(s.get("source", "")) or None,
             "pmid": pmid,
@@ -653,7 +694,13 @@ def parse_graphic(root: Tag, page: dict, assets_dir: Path, rel_assets: str) -> d
                 images.append({"url": src, "alt": img.get("alt") or None})
         if images:
             f["images"] = images
-        for key, cls in (("legend", "graphic_lgnd"), ("footnotes", "graphic_footnotes"), ("source", "graphic_reference")):
+        # Text description of an image (alt text), kept even when the picture itself is missing.
+        described = [clean(i.get("alt") or "") for i in (content.find_all("img") if content else [])]
+        described = [d for d in described if len(d) > 40]
+        if described:
+            f["image_description"] = " ".join(dict.fromkeys(described))
+        for key, cls in (("legend", "graphic_lgnd"), ("footnotes", "graphic_footnotes"), ("source", "graphic_reference"),
+                         ("copyright", "contractual")):
             el = fig.find(class_=cls)
             if el and clean(el.get_text(" ")):
                 f[key] = generic_blocks(el)
@@ -704,7 +751,9 @@ def render_markdown(doc: dict) -> str:
         lines += [block_md(b) for b in f["blocks"]] + [""]
         for img in f.get("images", []):
             lines += [f"![{f.get('title') or 'image'}]({img.get('file') or img.get('url')})", ""]
-        for key in ("legend", "footnotes", "source"):
+        if f.get("image_description"):
+            lines += [f"**Image description:** {f['image_description']}", ""]
+        for key in ("legend", "footnotes", "source", "copyright"):
             if f.get(key):
                 lines += [f"**{key.capitalize()}:** " + " ".join(b["markdown"] for b in f[key]), ""]
     if doc.get("references"):
@@ -721,7 +770,8 @@ def plain_text(doc: dict) -> str:
         parts += [b["text"] for b in s["blocks"]]
     for f in doc.get("figures", []):
         parts += [f.get("title") or ""] + [b["text"] for b in f["blocks"]]
-        for key in ("legend", "footnotes", "source"):
+        parts.append(f.get("image_description") or "")
+        for key in ("legend", "footnotes", "source", "copyright"):
             parts += [b["text"] for b in f.get(key, [])]
     return "\n\n".join(p for p in parts if p)
 

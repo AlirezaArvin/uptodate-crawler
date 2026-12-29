@@ -3,11 +3,12 @@
 import path from "node:path";
 import { hasSelection, loadOptions } from "../lib/config.mjs";
 import { formatDuration } from "../lib/medilib.mjs";
-import { SiteMap, buildPlan } from "../lib/plan.mjs";
-import { dirSize, loadLedger } from "../lib/store.mjs";
+import { SiteMap, applyParts, buildPlan } from "../lib/plan.mjs";
+import { dirSize, loadLedger, localDay } from "../lib/store.mjs";
 
 const { options, rest } = loadOptions(process.argv.slice(2), { allowUnknown: true });
 const map = SiteMap.load(options.map_file);
+const partLabels = options.part !== undefined ? applyParts(map, options) : null;
 const ledger = await loadLedger(path.join(options.data_dir, "ledger.jsonl"));
 const pad = (v, n) => String(v).padStart(n);
 
@@ -15,9 +16,12 @@ const records = [...ledger.ok.values()];
 const graphics = records.filter((r) => r.kind === "graphic").length;
 const raw = await dirSize(path.join(options.data_dir, "raw"));
 console.log(`Crawler ${options.crawler_name} · data ${options.data_dir}`);
+if (partLabels) console.log(`Part: ${partLabels.join(" + ")}`);
 console.log(`Captured: ${records.length - graphics} pages + ${graphics} graphics · ${(raw.bytes / 1048576).toFixed(1)} MB raw`);
 const byCrawler = new Map();
 for (const r of records) byCrawler.set(r.crawler ?? "(unknown)", (byCrawler.get(r.crawler ?? "(unknown)") ?? 0) + 1);
+const today = ledger.perDay.get(localDay()) ?? 0;
+console.log(`Today (${localDay()}): ${today} page loads${options.daily_limit ? ` of the daily limit ${options.daily_limit}` : ""}`);
 if (byCrawler.size > 1) console.log(`By crawler: ${[...byCrawler].map(([k, v]) => `${k} ${v}`).join(", ")}`);
 
 if (hasSelection(options)) {
@@ -59,6 +63,12 @@ if (hasSelection(options)) {
   console.log("\n(No selection configured in crawler.config.jsonc: showing captures only.)");
 }
 
+const missing = new Set();
+for (const r of records) {
+  if (r.kind === "graphic") continue;
+  for (const g of r.links?.graphics ?? []) if (!ledger.ok.has(String(g))) missing.add(String(g));
+}
+if (missing.size) console.log(`Graphics still missing for captured pages: ${missing.size} (the next crawl fetches them first)`);
 const last = records.at(-1);
 if (last) console.log(`Last capture: ${last.id} "${last.title}" at ${last.at}`);
 const errors = [...ledger.errors.values()];

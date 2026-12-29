@@ -1,21 +1,24 @@
 #!/usr/bin/env node
-// Import a MediLib login session exported from your own browser into the
-// crawler's browser profile, then verify full-article access.
+// Log the crawler's own browser in to MediLib, then verify full-article access.
 //
+//   npm run login                       a browser window opens: log in there yourself
 //   npm run login -- medilib_cookies.json [--keep-file]
-//   npm run login                       (no file: only check the current session)
+//                                       or import a session exported from your own browser
+//   npm run check-login                 only check the current session
 //
 // Accepts: Cookie-Editor / EditThisCookie JSON export (array of cookies),
 // Playwright storageState JSON ({cookies:[...]}), or Netscape cookies.txt.
 // The cookie file is a password-equivalent secret: it is deleted after a
 // successful import unless --keep-file is given.
 import fs from "node:fs/promises";
+import readline from "node:readline/promises";
 import { loadOptions } from "../lib/config.mjs";
-import { launchBrowser, openPage } from "../lib/medilib.mjs";
+import { BASE_URL, launchBrowser, openPage } from "../lib/medilib.mjs";
 
 const { options, rest } = loadOptions(process.argv.slice(2), { allowUnknown: true });
 const keepFile = rest.includes("--keep-file");
 const file = rest.find((a) => !a.startsWith("--"));
+const windowLogin = !file && !rest.includes("--check");
 
 function parse(text) {
   if (text.startsWith("[") || text.startsWith("{")) {
@@ -57,6 +60,21 @@ if (file) {
   console.log(`Importing ${cookies.length} medilib.ir cookies: ${cookies.map((c) => c.name).join(", ")}`);
 }
 
+if (windowLogin) {
+  const { context, page } = await launchBrowser({ profilePath: options.profile_dir, headless: false, browser: options.browser });
+  await openPage(page, `${BASE_URL}/`, { timeoutMs: options.timeout_ms }).catch(() => {});
+  console.log(
+    "\nA browser window has opened on medilib.ir.\n" +
+      "  1. Log in there with YOUR MediLib account (phone number, code, as usual).\n" +
+      "  2. Check that you can open an UpToDate article.\n" +
+      "  3. Come back here and press Enter (or just close the browser window).\n",
+  );
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  await Promise.race([rl.question("Press Enter when you are logged in… "), new Promise((r) => context.on("close", r))]);
+  rl.close();
+  await context.close().catch(() => {});
+}
+
 const { context, page } = await launchBrowser({ profilePath: options.profile_dir, headless: !options.headed, browser: options.browser });
 let ok = false;
 let detail = "";
@@ -77,13 +95,13 @@ if (ok) {
     await fs.rm(file, { force: true });
     console.log(`Deleted ${file} (it is a secret).`);
   }
-  console.log("Do not press \"log out\" in the browser you exported from: that would end this session too.");
+  if (file) console.log("Do not press \"log out\" in the browser you exported from: that would end this session too.");
 } else {
   console.error(`FAILED: ${detail}`);
   console.error(
     file
       ? "Make sure you are logged in at medilib.ir in that browser and can open a full article, then export again."
-      : "No valid session. Export your cookies and run: npm run login -- medilib_cookies.json",
+      : "Not logged in. Run `npm run login` again and log in in the window that opens.",
   );
 }
 process.exit(ok ? 0 : 1);

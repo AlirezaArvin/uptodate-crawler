@@ -14,7 +14,12 @@
     "merge": "node tools/merge.mjs",
     "parse": "node tools/py.mjs parse_pages.py",
     "export": "node tools/py.mjs export_rag.py",
-    "map": "node crawl_map.mjs"
+    "map": "node crawl_map.mjs",
+    "verify": "node tools/py.mjs tools/verify_data.py",
+    "choose": "node tools/choose.mjs",
+    "parts": "node tools/choose.mjs --list",
+    "setup-parser": "node tools/setup.mjs --parser",
+    "check-login": "node tools/import_cookies.mjs --check"
   },
   "dependencies": {
     "playwright": "^1.65.1"

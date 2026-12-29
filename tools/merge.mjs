@@ -21,6 +21,12 @@ for (let i = 0; i < rest.length; i += 1) {
   if (rest[i] === "--into") target = path.resolve(rest[++i]);
   else sources.push(path.resolve(rest[i]));
 }
+// Accept the folder a friend sent (".../sara_data" holding ledger.jsonl, or holding a data/ folder).
+for (let i = 0; i < sources.length; i += 1) {
+  if (!existsSync(path.join(sources[i], "ledger.jsonl")) && existsSync(path.join(sources[i], "data", "ledger.jsonl"))) {
+    sources[i] = path.join(sources[i], "data");
+  }
+}
 if (!sources.length) {
   console.error("Usage: npm run merge -- <other data folder> [...] [--into <target folder>]");
   process.exit(2);
